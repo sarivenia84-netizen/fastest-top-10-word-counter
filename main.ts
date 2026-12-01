@@ -1,20 +1,25 @@
 import { readFileSync, writeFileSync, mkdirSync, readdirSync } from "fs";
 
 function solve(): void {
+  // Collect input filenames from /input directory; skip if unavailable
   let files: string[] = [];
   try { files = readdirSync("/input"); } catch { /* none */ }
+  // Ensure output directory exists
   mkdirSync("/output", { recursive: true });
+  // Exit early if no input files
   if (files.length === 0) { writeFileSync("/output/.out", ""); return; }
   const name = files[0];
+  // Read the first input file as a buffer of bytes
   const buf = readFileSync("/input/" + name);
   const u8 = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   const n = buf.length;
 
+  // Hash table capacity (65536) and bit mask for slot indexing
   let cap = 1 << 16;
   let mask = cap - 1;
-  let h1T = new Int32Array(cap);
-  let h2T = new Int32Array(cap);
-  let countT = new Uint32Array(cap);
+  let hash1 = new Int32Array(cap);
+  let hash2 = new Int32Array(cap);
+  let counts = new Uint32Array(cap);
   let lenT = new Uint16Array(cap);
   let offT = new Uint32Array(cap);
   let pool = new Uint8Array(1 << 20);
@@ -22,17 +27,25 @@ function solve(): void {
   let used = 0;
 
   function rehash(): void {
+    // Double the hash table capacity and rebuild the lookup structure
     const oc = cap;
-    cap <<= 1; mask = cap - 1;
+    cap <<= 1;
+    mask = cap - 1;
+    // Prepare new slot arrays for the expanded table
     const nh = new Int32Array(cap), nh2 = new Int32Array(cap), nc = new Uint32Array(cap),
       nl = new Uint16Array(cap), no = new Uint32Array(cap);
+    // Rehash each occupied slot from the old table into the new larger table
     for (let i = 0; i < oc; i++) {
-      if (h1T[i] === 0) continue;
-      let s = (Math.imul(h1T[i], 0x9e3779b1) >>> 12) & mask;
+      if (hash1[i] === 0) continue;
+      // Compute initial probe slot using FNV-1a style multiplication
+      let s = (Math.imul(hash1[i], 0x9e3779b1) >>> 12) & mask;
+      // Linear probing: advance past any non-empty slot
       while (nh[s] !== 0) s = (s + 1) & mask;
-      nh[s] = h1T[i]; nh2[s] = h2T[i]; nc[s] = countT[i]; nl[s] = lenT[i]; no[s] = offT[i];
+      // Copy the entry: hash1, hash2, count, length, and byte offset
+      nh[s] = hash1[i]; nh2[s] = hash2[i]; nc[s] = counts[i]; nl[s] = lenT[i]; no[s] = offT[i];
     }
-    h1T = nh; h2T = nh2; countT = nc; lenT = nl; offT = no;
+    // Swap the new tables into place, replacing the old ones
+    hash1 = nh; hash2 = nh2; counts = nc; lenT = nl; offT = no;
   }
 
   let i = 0;
@@ -54,7 +67,7 @@ function solve(): void {
     const a = h1 | 1;
     let slot = (Math.imul(h1, 0x9e3779b1) >>> 12) & mask;
     for (;;) {
-      const sh = h1T[slot];
+      const sh = hash1[slot];
       if (sh === 0) {
         if (poolLen + len > pool.length) {
           const np = new Uint8Array(Math.max(pool.length * 2, poolLen + len));
@@ -67,40 +80,41 @@ function solve(): void {
           pool[off + k] = c;
         }
         poolLen += len;
-        h1T[slot] = a; h2T[slot] = h2; countT[slot] = 1; lenT[slot] = len; offT[slot] = off;
+        hash1[slot] = a; hash2[slot] = h2; counts[slot] = 1; lenT[slot] = len; offT[slot] = off;
         if (++used * 5 > (cap * 3)) rehash();
         break;
       }
-      if (sh === a && h2T[slot] === h2) { countT[slot]++; break; }
+      if (sh === a && hash2[slot] === h2) { counts[slot]++; break; }
       slot = (slot + 1) & mask;
     }
   }
 
-  function byteCmp(oa: number, la: number, ob: number, lb: number): number {
+  // Compare two byte sequences from the pool; return negative, zero, or positive based on lexicographic order
+  function compareBytes(oa: number, la: number, ob: number, lb: number): number {
     const m = la < lb ? la : lb;
     for (let k = 0; k < m; k++) { const d = pool[oa + k] - pool[ob + k]; if (d !== 0) return d; }
     return la - lb;
   }
-  const bestC = new Uint32Array(10);
-  const bestO = new Uint32Array(10);
-  const bestL = new Uint16Array(10);
-  let bn = 0;
+  const topCounts = new Uint32Array(10);
+  const topOffsets = new Uint32Array(10);
+  const topLengths = new Uint16Array(10);
+  let bestIdx = 0;
   for (let s = 0; s < cap; s++) {
-    if (h1T[s] === 0) continue;
-    const c = countT[s], o = offT[s], l = lenT[s];
-    let pos = bn;
-    for (let p = 0; p < bn; p++) {
-      if (c > bestC[p] || (c === bestC[p] && byteCmp(o, l, bestO[p], bestL[p]) < 0)) { pos = p; break; }
+    if (hash1[s] === 0) continue;
+    const c = counts[s], o = offT[s], l = lenT[s];
+    let pos = bestIdx;
+    for (let p = 0; p < bestIdx; p++) {
+      if (c > topCounts[p] || (c === topCounts[p] && compareBytes(o, l, topOffsets[p], topLengths[p]) < 0)) { pos = p; break; }
     }
     if (pos >= 10) continue;
-    if (bn < 10) bn++;
-    for (let q = (bn < 10 ? bn : 10) - 1; q > pos; q--) { bestC[q] = bestC[q - 1]; bestO[q] = bestO[q - 1]; bestL[q] = bestL[q - 1]; }
-    bestC[pos] = c; bestO[pos] = o; bestL[pos] = l;
+    if (bestIdx < 10) bestIdx++;
+    for (let q = (bestIdx < 10 ? bestIdx : 10) - 1; q > pos; q--) { topCounts[q] = topCounts[q - 1]; topOffsets[q] = topOffsets[q - 1]; topLengths[q] = topLengths[q - 1]; }
+    topCounts[pos] = c; topOffsets[pos] = o; topLengths[pos] = l;
   }
 
   let out = "";
-  for (let p = 0; p < bn; p++) {
-    out += Buffer.from(pool.subarray(bestO[p], bestO[p] + bestL[p])).toString("latin1") + " " + bestC[p] + "\n";
+  for (let p = 0; p < bestIdx; p++) {
+    out += Buffer.from(pool.subarray(topOffsets[p], topOffsets[p] + topLengths[p])).toString("latin1") + " " + topCounts[p] + "\n";
   }
   writeFileSync("/output/" + name.replace(/\.in$/, ".out"), out, "latin1");
 }
